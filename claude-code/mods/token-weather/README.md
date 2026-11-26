@@ -33,8 +33,10 @@ These are the same figures the status line shows (`total_input_tokens`, `context
 
 | Hook | What it does |
 |------|--------------|
-| `session.start` | Takes a first reading, so the band shows before the first turn. |
+| `classic.SessionStart` | Starts over for each session: at startup, after `/clear`, and on resume, where it reads the resumed conversation's size from the event. |
 | `turn.complete` | Takes a reading after each main-loop turn. Subagent turns are skipped. |
+| `tool.call` | Refreshes the current turn's reading after each tool call, so the band moves during a long turn. |
+| `session.compact` | Shows the size after a compaction straight away, manual or automatic. |
 | `ui.render` with `{component: "AbovePrompt"}` | Draws the band as one line. |
 
 ## Demo
@@ -68,6 +70,7 @@ After one more file, 81% full. Claude Code's own notice reads 90%, because it co
   - The idea drew the chart with the `Svg` element. The terminal can't draw `Svg`, so the chart is a row of block characters.
   - The first icons were emoji, which weren't in the test terminal's font. The mod uses single-width text symbols instead, which line up in any terminal font.
   - Tested in Claude Code on a test repo of five 42 KB source files: three turns, each reading more files, moved the band from ☀ 18%, to ☂ 67%, to ☇ 81%.
+  - The first version only read at session start and after each turn, so a resumed session read 0, `/clear` kept the old figure, and `/compact` didn't show until the next turn. It now follows each session start, each compaction and each tool call.
 
 ## Run it
 
@@ -111,12 +114,12 @@ No environment variables or configuration.
 ## Notes / limitations
 
 - **The percentage is of the full window.** Claude Code's own "context used" notice counts against the auto-compact point, which is lower, so the two can differ. In testing, the band read 81% when the notice read 90%.
-- **The band updates once per turn**, not during a turn.
+- **The band updates after each tool call** and at the end of each turn, not while the model is writing. The chart keeps one bar per turn.
 - **The chart's bars are relative** to the fullest turn shown, so growth shows even at low fill. The percentage is the absolute figure.
-- **The history resets** when the session starts, or when the plugin reloads.
+- **The history resets** when a session starts (including `/clear` and resume), or when the plugin reloads.
 - **On a 1M-token window**, ordinary work stays at ☀ for a long time. That's accurate.
-- **One band per session.** Another plugin that draws `AbovePrompt` competes for the same band.
-- **Before the first response**, the band reads 0%, because no response has reported usage yet.
+- **One band per session.** Another plugin that draws `AbovePrompt` competes for the same band. Token Weather gives way: when another mod draws there (Blast Radius holding a command, say), the forecast is hidden until it's done.
+- **Before the first response** of a new session, the band reads 0%. A resumed session starts at the size of its last response.
 
 ## Dependencies
 

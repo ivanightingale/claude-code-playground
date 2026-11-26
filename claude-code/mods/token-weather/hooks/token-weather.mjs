@@ -5,8 +5,11 @@
 //
 // turn.complete: after each main-loop turn, read the context window's fill
 // from $.session.usage() (the same figures the status line shows) and keep
-// the last HISTORY readings.
-// session.start: take a first reading, so the band shows before any turn.
+// the last HISTORY readings, one per turn.
+// tool.call: during a turn, refresh that turn's reading after each tool.
+// classic.SessionStart: start over for every session the process runs (start,
+// /clear, resume), from the resumed transcript's size when there is one.
+// session.compact: show the size after a compaction straight away.
 // ui.render (AbovePrompt): one line: icon, forecast word, percent, tokens
 // used of the window, and a block-character chart of the recent turns.
 //
@@ -28,12 +31,45 @@ const FORECAST = [
 
 // Readings: { tokens, window, percent }, oldest first.
 let readings = [];
+// True from a turn's start until its first reading, which adds a bar; later
+// readings in the same turn replace it.
+let isNewTurn = true;
 
 export function register(on) {
-  on("session.start", async ($, e, next) => {
+  // Fires for every session the process runs, not only the first. For a
+  // resumed session $.session.usage() has no figure until it answers, and
+  // after a /clear it still holds the old session's, so use the event's.
+  on("classic.SessionStart", async ($, e, next) => {
     const result = await next(e);
-    readings = [];
-    await takeReading($);
+    if (e.source !== "compact") {
+      readings = [];
+      isNewTurn = true;
+      await record($, e.context_tokens ?? 0, false);
+    }
+    return result;
+  });
+
+  // Compaction isn't a turn, and usage() still reports the response before it.
+  on("session.compact", async ($, e, next) => {
+    const result = await next(e);
+    if (!e.agentId && e.trigger !== "precompute" && !result?.skip && typeof result?.tokensAfter === "number") {
+      await record($, result.tokensAfter, false);
+    }
+    return result;
+  });
+
+  on("turn.start", ($, e, next) => {
+    if (!e.agentId) {
+      isNewTurn = true;
+    }
+    return next(e);
+  });
+
+  on("tool.call", async ($, e, next) => {
+    const result = await next(e);
+    if (!e.agentId) {
+      await takeReading($);
+    }
     return result;
   });
 
@@ -46,32 +82,52 @@ export function register(on) {
     return result;
   });
 
-  on("ui.render", { component: "AbovePrompt" }, ($, e, next) => {
+  on("ui.render", { component: "AbovePrompt" }, async ($, e, next) => {
     if (e.hasSurvey || readings.length === 0) {
       return next(e);
+    }
+    // The forecast can wait: if another mod draws in the band (Blast Radius
+    // holding a command, say), show that instead.
+    // `{ type: "engine" }` means nothing below drew and core would draw its own.
+    const other = await next(e);
+    if (other && other.type !== "engine") {
+      return other;
     }
     const { Box, Text } = $.ui.resolve(e);
     return band(Box, Text, e.bodyColumns ?? 80);
   });
 }
 
+// A reading from usage(): a turn's first adds a bar, later ones replace it.
 async function takeReading($) {
+  await record($, null, !isNewTurn);
+  isNewTurn = false;
+}
+
+// tokens: null reads them from usage().
+async function record($, tokens, replace) {
   try {
     const { context } = await $.session.usage();
     if (!context || !context.window) {
       return;
     }
-    const tokens = context.tokens ?? 0;
-    const percent = Math.round(context.percent ?? (tokens / context.window) * 100);
-    // The session.start reading is 0 before any response; drop it once real readings arrive.
+    tokens ??= context.tokens ?? 0;
+    const window = 200_000;
+    // const percent = Math.round(context.percent ?? (tokens / context.window) * 100);
+    const percent = Math.round((tokens / window) * 100);
+    // A new session's reading is 0 before any response; drop it once real readings arrive.
     readings = readings.filter((r) => r.tokens > 0);
-    readings.push({ tokens, window: context.window, percent });
+    if (replace) {
+      readings.pop();
+    }
+    // readings.push({ tokens, window: context.window, percent });
+    readings.push({ tokens, window, percent });
     if (readings.length > HISTORY) {
       readings = readings.slice(-HISTORY);
     }
     $.ui.invalidate("ui.render");
   } catch {
-    // No reading this turn; the band keeps the last one.
+    // No reading this time; the band keeps the last one.
   }
 }
 
