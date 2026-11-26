@@ -19,6 +19,10 @@ const PANE_ID = "blast-radius";
 const POLL_SECONDS = "0.25";
 const HOLD_LIMIT_MS = 10 * 60 * 1000;
 const LIST_MAX = 10;
+// Claude Code places a pane a mod opens by itself only in a terminal this wide.
+const PANE_COLUMNS = 144;
+// How long a band hold waits to be drawn before saying it can't be seen.
+const BAND_WAIT_MS = 2000;
 
 // The call being held, or null. One at a time: Bash calls in a turn run in order.
 let held = null;
@@ -38,30 +42,43 @@ export function register(on) {
       }
       await $.process.run(["sleep", POLL_SECONDS], { timeoutMs: 5000 });
     }
-    const mine = { command: String(e.command), risk, report: null, decision: null, where: "pane" };
+    const mine = { command: String(e.command), risk, report: null, decision: null, where: "pane", bandDrawn: false };
     held = mine;
 
-    let opened = { isPlaced: false };
     let decision;
     let summary = risk.label;
     try {
       // Measure where the command will run: the session folder, moved by any
       // `cd dir &&` or `git -C dir` earlier in the same command line.
       const sessionCwd = await $.session.cwd();
-      const cwd = risk.dir ? await resolveDir($, sessionCwd, risk.dir) : sessionCwd;
-      mine.report = cwd === null
-        ? { summary: `${risk.label} in ${risk.dir}`, lines: [], note: `Couldn't find the folder ${risk.dir}, so I couldn't measure what this would change.` }
-        : await measure($, risk, cwd);
+      const lookup = makeLookup($, risk.vars);
+      const where = risk.dir ? await resolveDir($, sessionCwd, risk.dir, lookup) : { cwd: sessionCwd };
+      mine.report = where.cwd === null
+        ? { summary: `${risk.label} (could not measure it)`, lines: [], note: where.note }
+        : await measure($, risk, where.cwd, lookup);
       summary = mine.report.summary;
 
-      opened = await $.ui.open({ id: PANE_ID, title: "Blast Radius", focus: true, rows: paneRows(mine.report) });
+      const opened = await $.ui.open({ id: PANE_ID, title: "Blast Radius", focus: true, rows: paneRows(mine.report) });
       if (!opened.isPlaced) {
         mine.where = "band";
       }
       $.ui.invalidate("ui.render");
 
       const startedAt = await $.clock.now();
+      let warned = false;
       while (mine.decision === null) {
+        // The band may not redraw for one invalidate sent as the tool call
+        // starts, so keep asking until it has drawn and settled.
+        const waited = (await $.clock.now()) - startedAt;
+        if (mine.where === "band" && (!mine.bandDrawn || waited < BAND_WAIT_MS)) {
+          $.ui.invalidate("ui.render");
+        }
+        // Another mod may have the band, so nothing shows. Say so, and keep holding:
+        // widening the terminal places the waiting pane.
+        if (!warned && mine.where === "band" && !mine.bandDrawn && waited > BAND_WAIT_MS) {
+          warned = true;
+          $.ui.toast(`Blast Radius is holding a command: widen the terminal to ${PANE_COLUMNS} columns to answer, or turn off the mod that uses the band above the prompt.`);
+        }
         if (next.signal.aborted) {
           mine.decision = "interrupted";
           break;
@@ -78,10 +95,10 @@ export function register(on) {
       decision = mine.decision;
       // Close this call's pane before releasing the hold, so the next call's
       // pane can't be the one that gets closed.
+      // Close it even if it was never placed, or it would open, empty, when the
+      // terminal is widened later.
       try {
-        if (opened.isPlaced) {
-          await $.ui.close({ id: PANE_ID });
-        }
+        await $.ui.close({ id: PANE_ID });
       } catch {
         // the pane is already gone
       }
@@ -117,6 +134,7 @@ export function register(on) {
     if (held === null || held.report === null || held.where !== "band") {
       return next(e);
     }
+    held.bandDrawn = true;
     return draw($.ui.resolve(e), held);
   });
 }
@@ -128,50 +146,139 @@ const SUDO_VALUE_OPTIONS = new Set(["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-
 // Commands that only read, so a bare word "migrate" in them isn't a migration.
 const READ_ONLY = new Set(["ls", "cat", "echo", "printf", "grep", "rg", "find", "less", "head", "tail", "cd", "git"]);
 
-/** A folder a later `cd arg` moves to, given the folder so far (null = the session folder). */
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+/**
+ * A folder is the list of `cd` targets (words) taken so far, worked out when
+ * measuring, because a target may hold a $VAR. null in the list is a `cd -`
+ * or an empty popd, which depends on the shell's history.
+ */
 function joinDir(dir, arg) {
-  if (arg === undefined || arg === "~" || arg.startsWith("/") || arg.startsWith("~/")) {
-    return arg ?? "~";
+  return [...(dir ?? []), arg === undefined ? [{ text: "~", quote: "none" }] : arg];
+}
+
+/** Variables set by `NAME=value` or `export NAME=value` words, each kept with the variables it can see. */
+function assign(vars, words) {
+  const next = { ...vars };
+  for (const word of words) {
+    const at = word[0].text.indexOf("=");
+    const value = [{ text: word[0].text.slice(at + 1), quote: word[0].quote }, ...word.slice(1)];
+    next[word[0].text.slice(0, at)] = { word: value, scope: vars };
   }
-  return dir ? `${dir}/${arg}` : arg;
+  return next;
 }
 
 /** The first risky segment of a shell command, or null. */
 function classify(command) {
   let dir = null; // where a `cd` earlier on the line moved to; null means the session folder
-  const scopes = []; // dir to restore when a ( subshell ) closes
+  let vars = {}; // variables set earlier on the line
+  const scopes = []; // dir and vars to restore when a ( subshell ) closes
   const pushed = []; // pushd stack, for popd
-  for (const raw of command.split(/&&|\|\||;|\||\n/)) {
+  for (const raw of splitCommand(command)) {
     const opens = (raw.match(/^\s*\(+/)?.[0].trim().length) ?? 0;
     // Trailing redirects and & don't hide a closing ) : `(cd sub && make) > log`.
     const tail = raw.replace(/(?:\s*(?:\d*>>?|&>>?|<)\s*\S+|\s*&)+\s*$/, "");
     const closes = (tail.match(/\)+\s*$/)?.[0].trim().length) ?? 0;
     for (let k = 0; k < opens; k += 1) {
-      scopes.push(dir);
+      scopes.push([dir, vars]);
     }
     const risk = classifySegment(raw, dir, pushed);
-    if (risk !== null && risk.cd === undefined) {
-      return risk;
-    }
-    if (risk !== null) {
+    if (risk?.set !== undefined) {
+      vars = assign(vars, risk.set);
+    } else if (risk !== null && risk.cd === undefined) {
+      return { ...risk, vars };
+    } else if (risk !== null) {
       dir = risk.cd; // a cd, pushd or popd moved the folder
     }
     for (let k = 0; k < closes && scopes.length > 0; k += 1) {
-      dir = scopes.pop(); // a cd inside ( ... ) doesn't outlive it
+      [dir, vars] = scopes.pop(); // a cd inside ( ... ) doesn't outlive it
     }
   }
   return null;
 }
 
+/**
+ * Splits a command line on &&, ||, ;, | and line breaks, the way the shell
+ * would: not inside quotes, and not inside a heredoc's body, so the text of a
+ * commit message or a file written with `cat <<EOF` isn't read as commands.
+ */
+function splitCommand(command) {
+  const segments = [];
+  const heredocs = []; // delimiters of heredocs started on the current line, in order
+  let current = "";
+  let i = 0;
+  const cut = () => {
+    segments.push(current);
+    current = "";
+  };
+  while (i < command.length) {
+    const c = command[i];
+    if (c === "\\") {
+      current += command.slice(i, i + 2);
+      i += 2;
+    } else if (c === "'" || c === '"') {
+      // Find the closing quote; inside "...", a backslash escapes the next character.
+      let j = i + 1;
+      while (j < command.length && command[j] !== c) {
+        j += c === '"' && command[j] === "\\" ? 2 : 1;
+      }
+      current += command.slice(i, j + 1);
+      i = j + 1;
+    } else if (command.startsWith("<<", i) && command[i + 2] !== "<") {
+      // A bare number after << is read as a shift, as in $(( 1 << 2 )).
+      const m = /^<<(-?)[ \t]*(?:'([^']*)'|"([^"]*)"|\\?([^\s\d;&|<>()'"][^\s;&|<>()'"]*))/.exec(command.slice(i));
+      if (m === null) {
+        current += "<<";
+        i += 2;
+      } else {
+        heredocs.push({ word: m[2] ?? m[3] ?? m[4], tabs: m[1] === "-" });
+        current += m[0];
+        i += m[0].length;
+      }
+    } else if (c === "\n") {
+      cut();
+      i += 1;
+      // Skip each heredoc's body, up to the line that is its delimiter.
+      for (const { word, tabs } of heredocs.splice(0)) {
+        while (i < command.length) {
+          const end = command.indexOf("\n", i);
+          const line = command.slice(i, end === -1 ? command.length : end);
+          i = end === -1 ? command.length : end + 1;
+          if ((tabs ? line.replace(/^\t+/, "") : line) === word) {
+            break;
+          }
+        }
+      }
+    } else if (command.startsWith("&&", i) || command.startsWith("||", i)) {
+      cut();
+      i += 2;
+    } else if (c === ";" || c === "|") {
+      cut();
+      i += 1;
+    } else {
+      current += c;
+      i += 1;
+    }
+  }
+  segments.push(current);
+  return segments;
+}
+
 // Words that can come before the real command without changing what it does.
 const PREFIXES = new Set(["command", "exec", "env", "nohup", "time", "then", "do", "else", "!"]);
 
-/** One segment: a risk, { cd } for a folder change, or null. */
+/** One segment: a risk, { cd } for a folder change, { set } for variable assignments, or null. */
 function classifySegment(segment, dir, pushed) {
   {
-    const words = tokenize(segment.trim().replace(/^[({]+\s*/, "").replace(/\s*[)}]+$/, ""));
-    while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) {
+    // Only ever shortened from the front, so the last words.length of lexed line up with words.
+    // A closing } only ends a { group } as a word of its own, so ${D} keeps its brace.
+    const lexed = lex(segment.trim().replace(/^[({]+\s*/, "").replace(/(?:\s*\)+|(?:^|\s+)\}+)$/, ""));
+    const words = lexed.map(plain);
+    while (words.length > 0 && ASSIGNMENT.test(words[0])) {
       words.shift(); // leading VAR=value
+    }
+    if (words.length === 0) {
+      return lexed.length > 0 ? { set: lexed } : null; // a line of its own, so it sets shell variables
     }
     if (words[0] === "sudo") {
       words.shift();
@@ -197,24 +304,30 @@ function classifySegment(segment, dir, pushed) {
     if (first === undefined) {
       return null;
     }
+    const argWords = lexed.slice(lexed.length - args.length);
     const cmd = first.replace(/^\\/, ""); // \rm skips aliases; it's still rm
+    if (cmd === "export") {
+      return { set: argWords.filter((w, k) => ASSIGNMENT.test(args[k])) };
+    }
     if (cmd === "cd") {
-      return { cd: args[0] === "-" ? "-" : joinDir(dir, args[0]) };
+      return { cd: args[0] === "-" ? joinDir(dir, null) : joinDir(dir, argWords[0]) };
     }
     if (cmd === "pushd") {
       pushed.push(dir);
-      return { cd: joinDir(dir, args[0]) };
+      return { cd: joinDir(dir, argWords[0]) };
     }
     if (cmd === "popd") {
-      return { cd: pushed.length > 0 ? pushed.pop() : "-" };
+      return { cd: pushed.length > 0 ? pushed.pop() : joinDir(dir, null) };
     }
     if (cmd === "rm" || cmd.endsWith("/rm")) {
       const flags = args.filter((a) => a.startsWith("-"));
       const recursive = flags.some((f) => f === "--recursive" || (/^-[^-]/.test(f) && /[rR]/.test(f)));
       const force = flags.some((f) => f === "--force" || (/^-[^-]/.test(f) && f.includes("f")));
       if (recursive || force) {
-        const targets = args.filter((a) => !a.startsWith("-") || a === "-");
-        return { kind: "rm", label: `rm ${flags.join(" ")}`.trim(), targets, dir };
+        const kept = args.flatMap((a, k) => (!a.startsWith("-") || a === "-" ? [k] : []));
+        const targets = kept.map((k) => args[k]);
+        const targetWords = kept.map((k) => argWords[k]);
+        return { kind: "rm", label: `rm ${flags.join(" ")}`.trim(), targets, targetWords, dir };
       }
     }
     if (cmd === "git") {
@@ -223,7 +336,7 @@ function classifySegment(segment, dir, pushed) {
       let i = 0;
       while (i < args.length && args[i].startsWith("-")) {
         if (args[i] === "-C" && i + 1 < args.length) {
-          gitDir = joinDir(gitDir, args[i + 1]);
+          gitDir = joinDir(gitDir, argWords[i + 1]);
           i += 2;
         } else if (args[i] === "-c" && i + 1 < args.length) {
           i += 2;
@@ -260,44 +373,234 @@ function classifySegment(segment, dir, pushed) {
     if (/\bmanage\.py\s+migrate\b/.test(joined)) {
       return { kind: "migrate", tool: "django", label: "manage.py migrate", dir };
     }
-    if (!READ_ONLY.has(cmd) && args.includes("migrate")) {
+    // Any other tool: `migrate` as its subcommand (`flyway migrate`, `php artisan migrate`).
+    if (!READ_ONLY.has(cmd) && args.filter((a) => !a.startsWith("-")).slice(0, 2).includes("migrate")) {
       return { kind: "migrate", tool: "unknown", label: "migrate", dir };
     }
   }
   return null;
 }
 
-// Resolves a `cd` target to an absolute folder, or null if it doesn't exist.
-// The target is passed as an argument, never as source.
-const CD_SCRIPT = `unset CDPATH; d="$1"; case "$d" in "~") d="$HOME";; "~/"*) d="$HOME/\${d#\\~/}";; esac; cd -- "$d" 2>/dev/null && pwd -P`;
+// Checks a folder exists and gives its real path. The folder is passed as an
+// argument, never as source.
+const CD_SCRIPT = `unset CDPATH; cd -- "$1" 2>/dev/null && pwd -P`;
 
-async function resolveDir($, sessionCwd, dir) {
-  if (dir === "-") {
-    return null; // `cd -` depends on the shell's history
+/** { cwd } for the folder the command runs in, or { cwd: null, note } if it can't be worked out. */
+async function resolveDir($, sessionCwd, dir, lookup) {
+  let path = sessionCwd;
+  for (const word of dir) {
+    if (word === null) {
+      path = null; // `cd -` and an empty popd depend on the shell's history
+      continue;
+    }
+    const { fields, problems } = await expandWord(word, lookup);
+    if (problems.length > 0) {
+      return { cwd: null, note: `Couldn't work out the folder it runs in: ${problems.join("; ")}.` };
+    }
+    const target = fields[0]?.text ?? "";
+    path = target.startsWith("/") ? target : path === null ? null : `${path}/${target}`;
   }
-  const run = await $.process.run(["bash", "-c", CD_SCRIPT, "blast-radius", dir], { cwd: sessionCwd, timeoutMs: 5000 });
+  if (path === null) {
+    return { cwd: null, note: "The command moves with cd - or popd first, so I can't tell which folder it runs in." };
+  }
+  const run = await $.process.run(["bash", "-c", CD_SCRIPT, "blast-radius", path], { cwd: sessionCwd, timeoutMs: 5000 });
   const out = run.stdout.trim();
-  return run.exitCode === 0 && out !== "" ? out : null;
+  return run.exitCode === 0 && out !== ""
+    ? { cwd: out }
+    : { cwd: null, note: `Couldn't find the folder ${path}, so I couldn't measure what this would change.` };
 }
 
-/** Splits one segment into words, honouring quotes. Good enough to read flags and paths. */
-function tokenize(text) {
+/**
+ * Splits one segment into words. Each word is a list of parts { text, quote },
+ * where quote is "none", "double", or "single" (also used for a backslash-escaped
+ * character), so `"$D"/*` stays one word and the shell's expansion rules can be
+ * applied later. Good enough to read flags and paths.
+ */
+function lex(text) {
   const words = [];
-  const re = /"((?:[^"\\]|\\.)*)"|'([^']*)'|(\S+)/g;
-  let m;
-  while ((m = re.exec(text)) !== null) {
-    words.push(m[1] ?? m[2] ?? m[3]);
+  let word = null;
+  const add = (t, quote) => {
+    word ??= [];
+    const last = word[word.length - 1];
+    if (last !== undefined && last.quote === quote) {
+      last.text += t;
+    } else {
+      word.push({ text: t, quote });
+    }
+  };
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (/\s/.test(c)) {
+      if (word !== null) {
+        words.push(word);
+        word = null;
+      }
+      i += 1;
+    } else if (c === "'") {
+      const end = text.indexOf("'", i + 1);
+      const stop = end === -1 ? text.length : end;
+      add(text.slice(i + 1, stop), "single");
+      i = stop + 1;
+    } else if (c === '"') {
+      add("", "double");
+      i += 1;
+      while (i < text.length && text[i] !== '"') {
+        if (text[i] === "\\" && i + 1 < text.length && '$`"\\'.includes(text[i + 1])) {
+          add(text[i + 1], "single"); // \$ inside "..." is a literal $
+          i += 2;
+        } else {
+          add(text[i], "double");
+          i += 1;
+        }
+      }
+      i += 1;
+    } else if (c === "\\" && i + 1 < text.length) {
+      add(text[i + 1], "single");
+      i += 2;
+    } else {
+      add(c, "none");
+      i += 1;
+    }
+  }
+  if (word !== null) {
+    words.push(word);
   }
   return words;
+}
+
+/** A word's text with the quotes taken off and nothing expanded. */
+function plain(word) {
+  return word.map((p) => p.text).join("");
+}
+
+// ---- Expanding variables --------------------------------------------------
+
+// Reads one variable from the environment. The name is checked by the caller and
+// passed as an argument; ${!1} reads it without running anything in its value.
+const ENV_SCRIPT = `if [ -n "\${!1+x}" ]; then printf %s "\${!1}"; else exit 3; fi`;
+
+/** A cached name -> { value, problems, blocked } lookup: line variables first, then the environment. */
+function makeLookup($, vars) {
+  const cache = new Map();
+  return (name) => {
+    if (!cache.has(name)) {
+      cache.set(name, lookupVar($, vars ?? {}, name));
+    }
+    return cache.get(name);
+  };
+}
+
+async function lookupVar($, vars, name) {
+  const set = vars[name];
+  if (set !== undefined) {
+    // An assignment's value isn't split or globbed.
+    const { fields, problems, blocked } = await expandWord(set.word, makeLookup($, set.scope), true);
+    return { value: fields[0]?.text ?? "", problems, blocked };
+  }
+  const run = await $.process.run(["bash", "-c", ENV_SCRIPT, "blast-radius", name], { timeoutMs: 5000 });
+  return { value: run.exitCode === 0 ? run.stdout : undefined, problems: [], blocked: false };
+}
+
+/**
+ * Expands a word the way the shell would: ~, $NAME and ${NAME}, then splitting
+ * an unquoted value on spaces. Nothing is run. Returns { fields, problems, blocked }:
+ * each field is { text, path, glob }, where path escapes the glob characters
+ * that came from quotes, for compgen -G. problems lists what couldn't be
+ * expanded, or a variable that's unset or empty; blocked means the value can't be
+ * known at all ($(...), `...`, $1 and the like).
+ */
+async function expandWord(word, lookup, isAssignment = false) {
+  const fields = [];
+  const problems = [];
+  let blocked = false;
+  let cur = null; // pieces of the field being built: { s, active }, active = glob characters work
+  const add = (s, active) => {
+    cur ??= [];
+    cur.push({ s, active });
+  };
+  for (const [k, part] of word.entries()) {
+    let text = part.text;
+    if (part.quote === "single") {
+      add(text, false);
+      continue;
+    }
+    const unquoted = part.quote === "none" && !isAssignment;
+    if (part.quote === "double") {
+      add("", false); // "" is still a word
+    }
+    if (k === 0 && part.quote === "none" && /^~(?=\/|$)/.test(text)) {
+      const home = await lookup("HOME");
+      if (!home.value) {
+        problems.push("~ needs $HOME, which is not set here");
+      }
+      add(home.value ?? "", false);
+      text = text.slice(1);
+    }
+    const re = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)|\$[({0-9@*#?$!-]|`[^`]*`?/g;
+    let at = 0;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      if (m.index > at) {
+        add(text.slice(at, m.index), unquoted);
+      }
+      at = re.lastIndex;
+      const name = m[1] ?? m[2];
+      if (name === undefined) {
+        blocked = true;
+        problems.push(`${m[0].startsWith("`") ? "`...`" : `${m[0]}...`} can't be expanded without running it`);
+        continue;
+      }
+      const found = await lookup(name);
+      problems.push(...found.problems);
+      blocked ||= found.blocked;
+      if (!found.value) {
+        problems.push(`$${name} is ${found.value === undefined ? "not set" : "empty"} here`);
+      }
+      const value = found.value ?? "";
+      if (!unquoted) {
+        add(value, false);
+        continue;
+      }
+      // An unquoted value is split on spaces, and its glob characters work.
+      value.split(/[ \t\n]+/).forEach((piece, n) => {
+        if (n > 0 && cur !== null) {
+          fields.push(cur);
+          cur = null;
+        }
+        if (piece !== "") {
+          add(piece, true);
+        }
+      });
+    }
+    if (at < text.length) {
+      add(text.slice(at), unquoted);
+    }
+  }
+  if (cur !== null) {
+    fields.push(cur);
+  }
+  return {
+    fields: fields.map((pieces) => {
+      const glob = pieces.some((p) => p.active && /[*?[]/.test(p.s));
+      return {
+        text: pieces.map((p) => p.s).join(""),
+        path: pieces.map((p) => (glob && !p.active ? p.s.replace(/[\\*?[\]]/g, "\\$&") : p.s)).join(""),
+        glob,
+      };
+    }),
+    problems,
+    blocked,
+  };
 }
 
 // ---- Measuring the blast radius -------------------------------------------
 
 /** { summary, lines, note } for the pane. Never throws: a failed read is said, not hidden. */
-async function measure($, risk, cwd) {
+async function measure($, risk, cwd, lookup) {
   try {
     if (risk.kind === "rm") {
-      return await measureRm($, risk, cwd);
+      return await measureRm($, risk, cwd, lookup);
     }
     if (risk.kind === "migrate") {
       return await measureMigrations($, risk, cwd);
@@ -309,13 +612,14 @@ async function measure($, risk, cwd) {
 }
 
 // The paths are passed to bash as arguments, never as source, so nothing in
-// them runs. compgen -G expands a glob without command substitution.
+// them runs. Each is marked g: (a glob, expanded with compgen -G, which doesn't
+// run command substitutions) or l: (a literal path).
 const RM_SCRIPT = `
 shopt -s nullglob dotglob
 paths=()
-for p in "$@"; do
-  case "$p" in "~"|"~/"*) p="$HOME\${p#\\~}";; esac
-  if [[ "$p" == *[*?[]* ]]; then
+for a in "$@"; do
+  p="\${a#?:}"
+  if [[ "$a" == g:* ]]; then
     while IFS= read -r m; do paths+=("$m"); done < <(compgen -G "$p")
   elif [[ -e "$p" || -L "$p" ]]; then
     paths+=("$p")
@@ -330,24 +634,52 @@ echo "$files $(( \${kb:-0} * 1024 )) \${#paths[@]}"
 find "\${paths[@]}" \\( -type f -o -type l \\) 2>/dev/null | head -n ${LIST_MAX}
 `;
 
-async function measureRm($, risk, cwd) {
+async function measureRm($, risk, cwd, lookup) {
   if (risk.targets.length === 0) {
     return { summary: "rm with no paths", lines: [], note: "No paths to expand." };
   }
-  const run = await $.process.run(["bash", "-c", RM_SCRIPT, "blast-radius", ...risk.targets], { cwd, timeoutMs: 15000 });
+  // A target whose variables can't be worked out isn't measured, and the pane
+  // says so, rather than reporting that it would delete nothing.
+  const args = [];
+  const shown = [];
+  const problems = [];
+  for (const [k, word] of risk.targetWords.entries()) {
+    const { fields, problems: found, blocked } = await expandWord(word, lookup);
+    if (found.length > 0) {
+      const becomes = blocked ? "" : `, so ${risk.targets[k]} becomes ${fields.map((f) => f.text).join(" ") || "nothing"} unless the shell has it set`;
+      problems.push(`${found.join(", ")}${becomes}`);
+      continue;
+    }
+    for (const f of fields) {
+      if (f.text !== "") {
+        args.push(`${f.glob ? "g" : "l"}:${f.path}`);
+        shown.push(f.text);
+      }
+    }
+  }
+  const unmeasured = problems.length > 0 ? ` Not measured: ${problems.join("; ")}.` : "";
+  const more = problems.length > 0 ? ", or more" : "";
+  if (args.length === 0) {
+    return problems.length > 0
+      ? { summary: `${risk.label}: could not measure it`, lines: [], note: unmeasured.trim() }
+      : { summary: "rm with no paths", lines: [], note: "No paths to expand." };
+  }
+  const run = await $.process.run(["bash", "-c", RM_SCRIPT, "blast-radius", ...args], { cwd, timeoutMs: 15000 });
   const [head, ...rest] = run.stdout.split("\n").filter((l) => l !== "");
   const [files, bytes, found] = (head ?? "0 0 0").split(" ").map(Number);
   if (!found) {
-    return { summary: `delete nothing: no file matches ${risk.targets.join(" ")}`, lines: [], note: "The paths don't exist, so rm has nothing to remove." };
+    return problems.length > 0
+      ? { summary: `${risk.label}: could not measure it`, lines: [], note: `No file matches ${shown.join(" ")}.${unmeasured}` }
+      : { summary: `delete nothing: no file matches ${shown.join(" ")}`, lines: [], note: "The paths don't exist, so rm has nothing to remove." };
   }
   if (!files) {
-    return { summary: `delete ${found} ${found === 1 ? "path" : "paths"} with no files in ${found === 1 ? "it" : "them"}`, lines: [], note: `Paths: ${risk.targets.join(" ")}` };
+    return { summary: `delete ${found} ${found === 1 ? "path" : "paths"} with no files in ${found === 1 ? "it" : "them"}${more}`, lines: [], note: `Paths: ${shown.join(" ")}.${unmeasured}` };
   }
   return {
-    summary: `delete ${files} ${files === 1 ? "file" : "files"} (about ${size(bytes)})`,
+    summary: `delete ${files} ${files === 1 ? "file" : "files"} (about ${size(bytes)})${more}`,
     lines: rest.map((l) => l.replace(/^\.\//, "")),
     more: Math.max(0, files - rest.length),
-    note: `Paths: ${risk.targets.join(" ")}`,
+    note: `Paths: ${shown.join(" ")}.${unmeasured}`,
   };
 }
 

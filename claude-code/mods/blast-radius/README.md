@@ -14,7 +14,7 @@ When Claude calls Bash with one of the commands below, Blast Radius stops the ca
 | `git clean` | The untracked paths it would remove, from `git clean -n` with the same flags. |
 | `git push --force` (also `-f`, `--force-with-lease`, `+ref`) | The commits on the remote branch that your HEAD doesn't have, which the push would drop. |
 | `manage.py migrate`, `db:migrate`, `alembic upgrade`, `prisma migrate` | The pending migrations, from the tool's own status command. |
-| any other `migrate` | A note that it can't list the pending migrations for that tool. |
+| `migrate` as another tool's subcommand (`flyway migrate`) | A note that it can't list the pending migrations for that tool. |
 
 Every other command runs as normal. If the command line moves first, with `cd dir &&`, `pushd`/`popd` or `git -C dir`, Blast Radius measures in that folder. A `cd` inside `( ... )` only applies inside the parentheses, as in the shell.
 
@@ -59,6 +59,9 @@ The second try, after Proceed:
   - A pane needs room. In a narrow terminal Claude Code doesn't place it, so the mod checks `isPlaced` and draws the report in the `AbovePrompt` band instead.
   - Cancel has the focus when the pane opens, so pressing Enter refuses the command rather than running it.
   - An independent review before release found two problems in the measuring step, both fixed. A file named like a `find` action (for example `-delete`) that a glob matched could be read as an action while measuring, so relative paths now go to `find` with `./` in front. And a `cd` earlier on the command line was ignored, so the wrong folder was measured; the mod now follows `cd` and `git -C`. The same review led to smaller fixes: overlapping holds are queued, and the buttons always answer the command shown; an error while holding refuses the command; `git clean -e`, `src:dst` and `HEAD` force pushes are measured correctly; and sizes use `du -k`, which works on macOS as well as Linux.
+  - A later report found that `rm` paths with variables were understated. `rm -rf $D/*` looked for a file literally named `$D`, so the pane said it would delete nothing. Also, `"$D"/*` was split into `$D` and `/*`. Words are now read with their quoting: variables are expanded, a quoted `*` stays literal, and a path that can't be worked out is reported instead of being counted as empty.
+  - A heredoc whose body had the word `migrate` on a line was held as a migration, because the command was split on every line break and `;`, even inside quotes and heredoc bodies. Commands are now split only outside quotes, heredoc bodies are skipped, and a tool not known to it is held only when `migrate` is its subcommand (`flyway migrate`).
+  - In a narrow terminal with Token Weather on, nothing showed: Token Weather drew the band first. Token Weather and Replay Theater now give way to another mod's band, Blast Radius shows a notice when its report isn't drawn, and the waiting pane is closed when the command is answered, so it doesn't open empty on a later widening.
   - Tested in Claude Code, before those fixes: `rm -rf build` was held for more than 30 seconds, Cancel kept the files and Proceed deleted them; `git reset --hard` listed the two changed files and Cancel kept them; `git clean -fdx` was held. Force pushes and migrations were checked against the command classifier only, not run. The fixes are covered by tests of the classifier, the measuring step and the hold queue, run with Node against a stand-in for Claude Code; they haven't been re-run in a live session.
 
 ## Run it
@@ -112,16 +115,17 @@ No environment variables or configuration.
 
 ## Notes / limitations
 
-- It reads the command text. It doesn't parse shell fully: `$(...)`, aliases, `eval`, `bash -c "..."`, `xargs rm`, `find -delete`, scripts that call `rm`, and wrappers such as `timeout 5 rm`, `doas rm`, `time -p rm` or `env -i rm` aren't caught.
+- `$VAR`, `${VAR}` and `~` in `rm` paths and `cd`/`git -C` folders are expanded from assignments earlier on the line (`D=build; rm -rf "$D"`) and from Claude Code's own environment. That can differ from the Bash tool's shell, for example for a variable set in a shell profile. When a variable is unset or empty, or a path uses `$(...)`, backticks, `${VAR:-x}` or `$1`, that path isn't measured, and the pane says why and what an unset variable would turn the path into (`$D/*` becomes `/*`).
+- It reads the command text. It splits the line on `&&`, `||`, `;`, `|` and line breaks outside quotes, and skips heredoc bodies (`cat <<EOF`). It doesn't parse shell fully: commands inside quotes (`ssh host "rm -rf x"`), `$(...)`, aliases, `eval`, `bash -c "..."`, `xargs rm`, `find -delete`, scripts that call `rm`, and wrappers such as `timeout 5 rm`, `doas rm`, `time -p rm` or `env -i rm` aren't caught.
 - Only the first risky part of a command line is measured, and the pane shows the command on one line, cut off if it's long. Proceed runs the whole line as written.
 - It follows `cd`, `pushd`, `popd` and `git -C` on the same line. `cd -`, and a folder that doesn't exist, can't be measured; the pane says so and still holds the command. Otherwise it starts from the session's working folder.
-- In a narrow terminal the report is drawn in the band above the prompt, which only one mod can use at a time. If another mod that draws there (such as Replay Theater or Token Weather in this folder) takes the band, the Proceed and Cancel buttons may not show, and the command is refused after 10 minutes. Use a wider terminal, or turn the other mod off, when you rely on Blast Radius.
+- Claude Code places a pane that a mod opens by itself only in a terminal at least 144 columns wide. Below that, the report is drawn in the band above the prompt, and the pane waits: widening the terminal places it. The band is shared by every mod. Token Weather and Replay Theater in this folder give way to it, but a mod that doesn't can hide the report. If the report hasn't been drawn within 2 seconds, Blast Radius shows a notice saying a command is held. Widen the terminal to answer, or turn the other mod off. With no answer, the command is refused after 10 minutes.
 - One command is held at a time. A second risky call, from a subagent for example, waits until the first is answered.
 - It only watches the Bash tool. File edits and other tools aren't held.
 - The `rm` count is approximate: a path matched twice is counted twice, and a file name with a line break is not counted. The list shows the first 10 files. Counts come from `find` and sizes from `du -k`, so a size is the space on disk, to the nearest kilobyte. A very large tree can take a few seconds to measure.
 - The force-push list uses your last fetch of the remote branch. Without one, it can't list the dropped commits, and it says so. When the push names no remote, it assumes `origin`.
 - To list pending migrations, it runs the tool's own status command (for example `python3 manage.py showmigrations`), which loads your project's code before you choose Proceed or Cancel. If that fails, the pane says it couldn't list them.
-- A few harmless commands are held too, such as a commit whose message contains `; rm -rf`.
+- A few harmless commands are held too, such as `mytool migrate --dry-run` for a tool it doesn't know.
 - It checks one command at a time. It holds a call, but it doesn't sandbox it: after you press Proceed, the command runs as written.
 - This is a safety net, not a permission system. Use [permission rules](https://code.claude.com/docs/en/settings) for a hard block.
 
