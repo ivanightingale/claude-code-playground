@@ -1,0 +1,5 @@
+{
+  "name": "cache-timer",
+  "version": "0.1.0",
+  "description": "A status line timer since the last model request, with how long the prompt cache likely has left (5m or 1h)."
+}
