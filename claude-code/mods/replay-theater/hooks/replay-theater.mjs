@@ -221,9 +221,13 @@ export function register(on, options) {
   });
 
   // The band above the prompt: the hint and a button that opens the pane.
-  on("ui.render", { component: "AbovePrompt" }, ($, e, next) => {
+  on("ui.render", { component: "AbovePrompt" }, async ($, e, next) => {
     if (state.isOpen && state.inBand) return replayView($, e, true);
     if (!state.replay.length || state.isOpen) return next(e);
+    // The hint can wait: if another mod draws in the band, show that instead.
+    // `{ type: "engine" }` means nothing below drew and core would draw its own.
+    const other = await next(e);
+    if (other && other.type !== "engine") return other;
     const { Box, Text, Button } = $.ui.resolve(e);
     return Box({
       flexDirection: "row", gap: 2, paddingX: 1,

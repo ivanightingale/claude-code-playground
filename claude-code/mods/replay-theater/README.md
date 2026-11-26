@@ -118,7 +118,7 @@ No environment variables or configuration.
 - Edits made by subagents are included in the main turn's replay.
 - Claude Code 2.1.280 has no MultiEdit tool. The mod handles MultiEdit, one step per edit, for builds that have it. That path is untested.
 - If the terminal can't place a pane, the replay is drawn in the band above the prompt instead. That fallback is untested, because every width we tried (80 and 120 columns) placed the pane.
-- The band above the prompt is shared. If another mod also draws there, only one of them shows.
+- The band above the prompt is shared. If another mod also draws there, only one of them shows. The Replay hint gives way to another mod's band; an open replay doesn't.
 
 ## Dependencies
 
