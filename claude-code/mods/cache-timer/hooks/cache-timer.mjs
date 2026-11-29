@@ -2,13 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Cache Timer: time since the main loop's last model request, and how long
-// the prompt cache likely holds it, pinned to the status line.
+// the prompt cache likely holds it, drawn as a row of the status line.
 //
 // turn.step: each main-loop request notes when it was sent (a cache lifetime
 // counts from the request's start) and, from its usage, the lifetime the
 // cache gave what it wrote: 5m or 1h (the shorter when both).
-// session.start: a one-second ticker redraws the line when its text changes:
-// a stage (Hot, Warm, Cooling, Cold) and the minutes since and left.
+// session.start: a one-second ticker redraws the line when its text changes.
+// ui.render (StatusLine): the line: a stage (Hot, Warm, Cooling, Cold) in its
+// color, and the minutes since the request and left in the cache.
 // classic.SessionStart: a new or cleared conversation has no cached prefix
 // yet, so the timer clears; a resumed one picks up the last request this mod
 // saw for it, kept in $.store under the session id across restarts.
@@ -18,11 +19,12 @@
 const TTL_MS = { "5m": 5 * 60_000, "1h": 60 * 60_000 };
 // Stages, by the share of the cache lifetime used since the last request.
 // Single-width text symbols, not emoji: they line up in every terminal font.
+// `sgr` is the color as an escape code, for a status line command's output.
 const STAGES = [
-  { upTo: 0.4, icon: "♨", word: "Hot" },
-  { upTo: 0.8, icon: "☼", word: "Warm" },
-  { upTo: 1, icon: "≋", word: "Cooling" },
-  { upTo: Infinity, icon: "❄", word: "Cold" },
+  { upTo: 0.4, icon: "♨", word: "Hot", color: "red", sgr: 31 },
+  { upTo: 0.8, icon: "☼", word: "Warm", color: "yellow", sgr: 33 },
+  { upTo: 1, icon: "≋", word: "Cooling", color: "cyan", sgr: 36 },
+  { upTo: Infinity, icon: "❄", word: "Cold", color: "blue", sgr: 34 },
 ];
 
 // The last main-loop request that read or wrote the cache; null before one.
@@ -39,6 +41,8 @@ const KEEP_MS = 7 * 24 * 60 * 60_000;
 export function register(on) {
   on("session.start", async ($, e, next) => {
     const result = await next(e);
+    // Clears the plain status an earlier version of this mod pinned.
+    $.ui.status(undefined);
     ticker?.cancel();
     ticker = $.clock.every(1000, () => {
       void draw($);
@@ -80,6 +84,30 @@ export function register(on) {
       await draw($);
     }
     return next(e);
+  });
+
+  // The status line's row. With no status line command the row is the mod's
+  // own, in color; under a command's output it is a line of escape codes.
+  on("ui.render", { component: "StatusLine" }, async ($, e, next) => {
+    if (!cache) {
+      shown = undefined;
+      return next(e);
+    }
+    const parts = segments(cache, await $.clock.now());
+    shown = plain(parts);
+    if (e.props.text == null) {
+      if (e.props.maxRows < 1) {
+        return next(e);
+      }
+      const { Box, Text } = $.ui.resolve(e);
+      const row = Box({
+        flexDirection: "row",
+        children: parts.map((p) => Text({ ...p.props, children: p.text })),
+      });
+      // What other mods draw on the status line stays, above the timer.
+      return Box({ flexDirection: "column", children: [await next(e), row] });
+    }
+    return next({ ...e, props: { ...e.props, text: `${e.props.text}\n${escaped(parts)}` } });
   });
 
   on("session.compact", async ($, e, next) => {
@@ -155,29 +183,44 @@ function noteCache(sentAt, usage) {
   return true;
 }
 
+// Redraws the row when its words change, about once a minute.
 async function draw($) {
-  const text = cache ? line(cache, await $.clock.now()) : undefined;
+  const text = cache ? plain(segments(cache, await $.clock.now())) : undefined;
   if (text !== shown) {
     shown = text;
-    $.ui.status(text);
+    $.ui.invalidate("ui.render");
   }
 }
 
-function line(c, now) {
+// The line in three parts: the stage in its color, then the time since the
+// request, then the cache's time left, dim.
+function segments(c, now) {
   const elapsed = Math.max(0, now - c.at);
   const lifetime = TTL_MS[c.ttl];
   const stage = STAGES.find((st) => elapsed / lifetime < st.upTo) ?? STAGES[STAGES.length - 1];
   const left = lifetime - elapsed;
   const cacheText = left > 0 ? `cache ${minutes(left)} left` : "cache likely expired";
-  return `${stage.icon} ${stage.word} · ${minutes(elapsed)} since last request · ${cacheText} (${c.ttl})`;
+  return [
+    { text: `${stage.icon} ${stage.word}`, props: { color: stage.color, bold: true }, sgr: `1;${stage.sgr}` },
+    { text: ` · ${minutes(elapsed)} since last request`, props: {}, sgr: "" },
+    { text: ` · ${cacheText} (${c.ttl})`, props: { dimColor: true }, sgr: "2" },
+  ];
 }
 
-// Whole minutes, rounded down: <1m, 4m, 1h 4m, 2d. The ticker still runs each
-// second, but the line only changes when a minute passes.
+function plain(parts) {
+  return parts.map((p) => p.text).join("");
+}
+
+function escaped(parts) {
+  return parts.map((p) => (p.sgr ? `\x1b[${p.sgr}m${p.text}\x1b[0m` : p.text)).join("");
+}
+
+// Whole minutes, rounded down: <1m, 4m, 1h 4m, and >24h past a day. The
+// ticker still runs each second, but the line only changes when a minute passes.
 function minutes(ms) {
   const m = Math.floor(ms / 60_000);
   if (m < 1) return "<1m";
   if (m < 60) return `${m}m`;
-  const h = Math.floor(m / 60);
-  return h < 24 ? `${h}h ${m % 60}m` : `${Math.floor(h / 24)}d`;
+  if (m >= 24 * 60) return ">24h";
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
 }
